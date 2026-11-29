@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 )
 
 // URL layout
@@ -23,11 +24,13 @@ import (
 //	/s/{token}            public cover page of one event (token = random share link)
 //	/s/{token}/all        that event's photos by day
 //	/admin/{key}          owner's page: all events, copy/rotate links, upload
-//	/img/{auth}/{k}/{sz}  images; auth is a share token (that event's photos only) or the admin key
+//	/admin/{key}/edit     edit one event (?path=) · /admin/{key}/trash  the trash
+//	/img/{auth}/{k}/{sz}  images; auth is a share token (that event's visible photos only) or the admin key
 //
 // Guests can only reach events whose current token they hold. Folder names
 // never appear in public URLs.
 type Server struct {
+	editMu  sync.Mutex // one edit at a time
 	lib     *Library
 	shares  *Shares
 	index   []byte
@@ -57,6 +60,7 @@ func NewServer(lib *Library, shares *Shares, web fs.FS, lanURLs []string) http.H
 	m.HandleFunc("POST /api/admin/{admin}/rotate", s.admin(s.rotate))
 	m.HandleFunc("POST /api/admin/{admin}/upload", s.admin(s.upload))
 	m.HandleFunc("POST /api/admin/{admin}/mkdir", s.admin(s.mkdir))
+	s.editRoutes(m)
 
 	static := http.StripPrefix("/static/", http.FileServerFS(sub))
 	m.HandleFunc("GET /static/", func(w http.ResponseWriter, r *http.Request) {
@@ -142,7 +146,7 @@ func (s *Server) eventInfo(w http.ResponseWriter, r *http.Request, p string) {
 		return
 	}
 	// only what the cover needs: no paths, no other events
-	writeJSON(w, r, map[string]any{"name": info.Name, "count": info.Count, "first": info.First, "last": info.Last})
+	writeJSON(w, r, map[string]any{"name": info.Title, "desc": info.Desc, "count": info.Count, "first": info.First, "last": info.Last})
 }
 
 func (s *Server) feed(w http.ResponseWriter, r *http.Request, p string) {
@@ -167,7 +171,7 @@ func (s *Server) timeline(w http.ResponseWriter, r *http.Request, p string) {
 		httpError(w, 404, linkGone)
 		return
 	}
-	writeJSON(w, r, map[string]any{"name": t.Name, "days": t.Days})
+	writeJSON(w, r, map[string]any{"name": t.Title, "days": t.Days})
 }
 
 // image serves /img/{auth}/{key}/w (cover wall), /t (thumbnail), /l (viewer size) and /o (original).
@@ -180,7 +184,7 @@ func (s *Server) image(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if auth := r.PathValue("auth"); !s.shares.IsAdmin(auth) {
-		if folder, ok := s.shares.Path(auth); !ok || folder != p.Folder {
+		if folder, ok := s.shares.Path(auth); !ok || folder != p.Folder || p.Hidden {
 			http.NotFound(w, r)
 			return
 		}

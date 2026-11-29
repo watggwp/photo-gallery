@@ -131,3 +131,30 @@ func (s *Shares) Rotate(path string) string {
 	s.saveLocked()
 	return t
 }
+
+// RenameFolder keeps share links working when an event folder is renamed:
+// the folder and everything under it keep their tokens.
+func (s *Shares) RenameFolder(from, to string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for p, t := range s.tokens {
+		if np, ok := underPrefix(p, from, to); ok {
+			delete(s.tokens, p)
+			s.tokens[np], s.byToken[t] = t, np
+		}
+	}
+	s.saveLocked()
+}
+
+// Revoke kills the links of a folder and everything under it (event deleted).
+func (s *Shares) Revoke(path string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for p, t := range s.tokens {
+		if _, ok := underPrefix(p, path, path); ok {
+			delete(s.tokens, p)
+			delete(s.byToken, t)
+		}
+	}
+	s.saveLocked()
+}

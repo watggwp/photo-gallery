@@ -71,10 +71,12 @@ type Photo struct {
 	Name   string
 	Size   int64
 	Mtime  int64
-	W, H   int // display size, after EXIF orientation
+	W, H   int // display size, after EXIF orientation and the owner's rotation
 	Orient int
-	Taken  time.Time
-	Day    string // YYYY-MM-DD, local time
+	Rot    int // extra clockwise rotation set by the owner (0/90/180/270)
+	Hidden bool
+	Taken  time.Time // the owner's date fix if any, else EXIF, else file time
+	Day    string    // YYYY-MM-DD, local time
 }
 
 // meta is what we cache per file so a rescan doesn't have to reopen unchanged files.
@@ -86,13 +88,15 @@ type meta struct {
 
 type Folder struct {
 	Path, Name, Parent string
-	Photos             []*Photo // sorted by time taken
+	Photos             []*Photo // what guests see, sorted by time taken
+	All                []*Photo // including hidden photos (owner's editor)
 	Children           []*Folder
 }
 
 type Library struct {
 	root, dataDir string
 	thumbs        *ThumbStore
+	meta          *MetaStore
 
 	mu      sync.RWMutex
 	folders map[string]*Folder
@@ -110,6 +114,7 @@ func NewLibrary(root, dataDir string) *Library {
 		byKey:   map[string]*Photo{},
 		cache:   map[string]meta{},
 		thumbs:  NewThumbStore(filepath.Join(dataDir, "thumbs")),
+		meta:    LoadMeta(filepath.Join(dataDir, "meta.json")),
 	}
 	l.loadCache()
 	return l
@@ -158,13 +163,20 @@ func parentOf(rel string) string {
 	return d
 }
 
-func makeKey(rel string, size, mtime int64) string {
+// makeKey names a photo's cached images. It changes when the file, its path
+// or the owner's rotation changes, so image URLs can be cached forever.
+func makeKey(rel string, size, mtime int64, rot int) string {
 	h := sha1.New()
 	io.WriteString(h, rel)
 	binary.Write(h, binary.LittleEndian, size)
 	binary.Write(h, binary.LittleEndian, mtime)
+	if rot != 0 { // unrotated photos keep the keys they had before rotation existed
+		binary.Write(h, binary.LittleEndian, int64(rot))
+	}
 	return hex.EncodeToString(h.Sum(nil)[:8])
 }
+
+func normRot(r int) int { return ((r%360)+360)%360/90*90 }
 
 type candidate struct {
 	abs, rel    string
@@ -256,20 +268,31 @@ func (l *Library) Scan() error {
 		if m.W == 0 || m.H == 0 {
 			continue
 		}
+		edit := l.meta.Photo(c.rel)
 		taken := time.Unix(0, c.mtime)
-		if m.Taken != 0 {
+		if edit.Taken != 0 {
+			taken = time.Unix(edit.Taken, 0)
+		} else if m.Taken != 0 {
 			taken = time.Unix(m.Taken, 0)
 		}
+		rot := normRot(edit.Rot)
+		w, h := m.W, m.H
+		if rot == 90 || rot == 270 {
+			w, h = h, w
+		}
 		p := &Photo{
-			Key: makeKey(c.rel, c.size, c.mtime), Rel: c.rel, Folder: parentOf(c.rel), Name: path.Base(c.rel),
-			Size: c.size, Mtime: c.mtime, W: m.W, H: m.H, Orient: m.Orient,
+			Key: makeKey(c.rel, c.size, c.mtime, rot), Rel: c.rel, Folder: parentOf(c.rel), Name: path.Base(c.rel),
+			Size: c.size, Mtime: c.mtime, W: w, H: h, Orient: m.Orient, Rot: rot, Hidden: edit.Hidden,
 			Taken: taken, Day: taken.Format("2006-01-02"),
 		}
 		f := folders[p.Folder]
 		if f == nil {
 			continue
 		}
-		f.Photos = append(f.Photos, p)
+		f.All = append(f.All, p)
+		if !p.Hidden {
+			f.Photos = append(f.Photos, p)
+		}
 		byKey[p.Key] = p
 	}
 	for _, f := range folders {
@@ -278,28 +301,39 @@ func (l *Library) Scan() error {
 				parent.Children = append(parent.Children, f)
 			}
 		}
-		slices.SortFunc(f.Photos, func(a, b *Photo) int {
+		byTime := func(a, b *Photo) int {
 			if c := a.Taken.Compare(b.Taken); c != 0 {
 				return c
 			}
 			return strings.Compare(a.Name, b.Name)
-		})
+		}
+		slices.SortFunc(f.Photos, byTime)
+		slices.SortFunc(f.All, byTime)
 	}
 	for _, f := range folders {
 		slices.SortFunc(f.Children, func(a, b *Folder) int { return strings.Compare(a.Name, b.Name) })
 	}
 
 	l.mu.Lock()
-	oldCount := len(l.byKey)
+	old := l.byKey
 	l.folders, l.byKey = folders, byKey
 	l.mu.Unlock()
 
-	changed := len(todo) > 0 || len(newCache) != len(l.cache)
+	cacheChanged := len(todo) > 0 || len(newCache) != len(l.cache)
 	l.cache = newCache
-	if changed {
+	if cacheChanged {
 		l.saveCache()
 	}
-	if changed || oldCount != len(byKey) {
+	// any new or vanished key (new files, edits, renames) => clean up stale thumbnails
+	changed := cacheChanged || len(old) != len(byKey)
+	for k := range byKey {
+		if changed {
+			break
+		}
+		_, had := old[k]
+		changed = !had
+	}
+	if changed {
 		log.Printf("ในคลังมี %d รูป, %d โฟลเดอร์", len(byKey), len(folders)-1)
 	}
 
@@ -380,6 +414,8 @@ type FolderCard struct {
 type FolderInfo struct {
 	Path       string       `json:"path"`
 	Name       string       `json:"name"`
+	Title      string       `json:"title"` // display name: the owner's title, else the folder name
+	Desc       string       `json:"desc"`
 	Crumbs     []Crumb      `json:"crumbs"`
 	Count      int          `json:"count"` // photos directly in this folder
 	Total      int          `json:"total"` // including all subfolders
@@ -408,6 +444,7 @@ type DayGroup struct {
 type Timeline struct {
 	Path   string     `json:"path"`
 	Name   string     `json:"name"`
+	Title  string     `json:"title"`
 	Crumbs []Crumb    `json:"crumbs"`
 	Days   []DayGroup `json:"days"`
 }
@@ -448,7 +485,8 @@ func (l *Library) Folder(p string) (FolderInfo, bool) {
 	if !ok {
 		return FolderInfo{}, false
 	}
-	info := FolderInfo{Path: f.Path, Name: f.Name, Crumbs: l.crumbs(f), Count: len(f.Photos), Subfolders: []FolderCard{}}
+	ev := l.meta.Event(f.Path)
+	info := FolderInfo{Path: f.Path, Name: f.Name, Title: displayTitle(f, ev), Desc: ev.Desc, Crumbs: l.crumbs(f), Count: len(f.Photos), Subfolders: []FolderCard{}}
 	for _, c := range f.Children {
 		info.Subfolders = append(info.Subfolders, FolderCard{c.Path, c.Name, len(c.Photos), len(c.Children), cover(c, 0)})
 	}
@@ -464,8 +502,11 @@ func (l *Library) Folder(p string) (FolderInfo, bool) {
 type IndexEntry struct {
 	Path   string `json:"path"`
 	Name   string `json:"name"`
+	Title  string `json:"title"`
+	Desc   string `json:"desc"`
 	Parent string `json:"parent"`
-	Count  int    `json:"count"`
+	Count  int    `json:"count"`  // photos guests see
+	Hidden int    `json:"hidden"` // photos hidden from guests
 	Cover  string `json:"cover"`
 	First  string `json:"first"`
 	Last   string `json:"last"`
@@ -479,9 +520,10 @@ func (l *Library) Index() []IndexEntry {
 		if f.Path == "" {
 			continue
 		}
-		e := IndexEntry{Path: f.Path, Name: f.Name, Parent: f.Parent, Count: len(f.Photos)}
+		ev := l.meta.Event(f.Path)
+		e := IndexEntry{Path: f.Path, Name: f.Name, Title: displayTitle(f, ev), Desc: ev.Desc, Parent: f.Parent,
+			Count: len(f.Photos), Hidden: len(f.All) - len(f.Photos), Cover: coverKey(f, ev)}
 		if n := len(f.Photos); n > 0 {
-			e.Cover = f.Photos[n/2].Key
 			e.First, e.Last = f.Photos[0].Day, f.Photos[n-1].Day
 		}
 		out = append(out, e)
@@ -522,7 +564,7 @@ func (l *Library) Timeline(p string) (Timeline, bool) {
 	if !ok {
 		return Timeline{}, false
 	}
-	t := Timeline{Path: f.Path, Name: f.Name, Crumbs: l.crumbs(f), Days: []DayGroup{}}
+	t := Timeline{Path: f.Path, Name: f.Name, Title: displayTitle(f, l.meta.Event(f.Path)), Crumbs: l.crumbs(f), Days: []DayGroup{}}
 	for _, ph := range f.Photos {
 		if n := len(t.Days); n == 0 || t.Days[n-1].Day != ph.Day {
 			t.Days = append(t.Days, DayGroup{Day: ph.Day})
@@ -531,6 +573,108 @@ func (l *Library) Timeline(p string) (Timeline, bool) {
 		d.Photos = append(d.Photos, ph.JSON())
 	}
 	return t, true
+}
+
+func displayTitle(f *Folder, ev EventMeta) string {
+	if ev.Title != "" {
+		return ev.Title
+	}
+	return f.Name
+}
+
+// coverKey is the owner's chosen cover if it is still there and visible,
+// otherwise the middle photo.
+func coverKey(f *Folder, ev EventMeta) string {
+	if ev.Cover != "" {
+		for _, p := range f.Photos {
+			if p.Name == ev.Cover {
+				return p.Key
+			}
+		}
+	}
+	if n := len(f.Photos); n > 0 {
+		return f.Photos[n/2].Key
+	}
+	return ""
+}
+
+// EditPhoto is a photo as the owner's editor sees it.
+type EditPhoto struct {
+	PhotoJSON
+	Hidden bool  `json:"hidden"`
+	Rot    int   `json:"rot"`
+	Taken  int64 `json:"taken"` // unix seconds
+	Fixed  bool  `json:"fixed"` // date was set by the owner
+}
+
+type EditInfo struct {
+	Path   string      `json:"path"`
+	Name   string      `json:"name"`
+	Parent string      `json:"parent"`
+	Title  string      `json:"title"` // owner's title only ("" = folder name)
+	Desc   string      `json:"desc"`
+	Cover  string      `json:"cover"` // key of the cover in use
+	Photos []EditPhoto `json:"photos"`
+}
+
+func (l *Library) Edit(p string) (EditInfo, bool) {
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	f, ok := l.folders[normPath(p)]
+	if !ok || f.Path == "" {
+		return EditInfo{}, false
+	}
+	ev := l.meta.Event(f.Path)
+	info := EditInfo{Path: f.Path, Name: f.Name, Parent: f.Parent, Title: ev.Title, Desc: ev.Desc, Cover: coverKey(f, ev), Photos: []EditPhoto{}}
+	for _, ph := range f.All {
+		info.Photos = append(info.Photos, EditPhoto{ph.JSON(), ph.Hidden, ph.Rot, ph.Taken.Unix(), l.meta.Photo(ph.Rel).Taken != 0})
+	}
+	return info, true
+}
+
+// Photos returns the current photos of a folder by file name (including hidden).
+func (l *Library) PhotosIn(folder string, names []string) map[string]*Photo {
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	out := map[string]*Photo{}
+	if f, ok := l.folders[folder]; ok {
+		want := map[string]bool{}
+		for _, n := range names {
+			want[n] = true
+		}
+		for _, p := range f.All {
+			if want[p.Name] {
+				out[p.Name] = p
+			}
+		}
+	}
+	return out
+}
+
+// PhotosUnder returns every photo in a folder and its subfolders.
+func (l *Library) PhotosUnder(folder string) []*Photo {
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	var out []*Photo
+	for _, p := range l.byKey {
+		if _, ok := underPrefix(p.Folder, folder, folder); ok {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+// MoveCache carries cached file info along with moved files (old -> new path),
+// so the next scan doesn't have to reopen them.
+func (l *Library) MoveCache(moves map[string]string) {
+	l.scanMu.Lock()
+	defer l.scanMu.Unlock()
+	for from, to := range moves {
+		if m, ok := l.cache[from]; ok {
+			delete(l.cache, from)
+			l.cache[to] = m
+		}
+	}
 }
 
 func (l *Library) Lookup(key string) *Photo {

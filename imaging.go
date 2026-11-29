@@ -90,7 +90,7 @@ func (t *ThumbStore) Ensure(p *Photo, abs string) error {
 		// thumbnail instead of decoding the original again
 		c.err = deriveWall(t.Path(p.Key, "t"), t.Path(p.Key, "w"))
 	} else {
-		c.err = generate(abs, p.Orient, func(size string) string { return t.Path(p.Key, size) })
+		c.err = generate(abs, p.Orient, p.Rot, func(size string) string { return t.Path(p.Key, size) })
 	}
 	<-t.sem
 
@@ -180,7 +180,7 @@ func deriveWall(thumbPath, wallPath string) error {
 	return writeJPEG(wallPath, scaleTo(img, ww, wh, draw.CatmullRom), 72)
 }
 
-func generate(src string, orient int, out func(size string) string) error {
+func generate(src string, orient, rot int, out func(size string) string) error {
 	f, err := os.Open(src)
 	if err != nil {
 		return err
@@ -203,6 +203,7 @@ func generate(src string, orient int, out func(size string) string) error {
 	b := img.Bounds()
 	lw, lh := fit(b.Dx(), b.Dy(), largeMax)
 	large := applyOrientation(scaleTo(img, lw, lh, draw.BiLinear), orient)
+	large = applyOrientation(large, rotToOrientation[rot]) // the owner's extra rotation
 	tw, th := fit(large.Bounds().Dx(), large.Bounds().Dy(), thumbMax)
 	thumb := scaleTo(large, tw, th, draw.CatmullRom)
 	ww, wh := fit(tw, th, wallMax)
@@ -214,6 +215,23 @@ func generate(src string, orient int, out func(size string) string) error {
 		return err
 	}
 	return writeJPEG(out("t"), thumb, 80) // written last: its presence means the set is complete
+}
+
+// rotToOrientation maps a clockwise rotation to the matching EXIF orientation value.
+var rotToOrientation = map[int]int{0: 1, 90: 6, 180: 3, 270: 8}
+
+// Rekey renames a photo's cached images when only its key changed (file
+// moved or renamed), so they don't have to be generated again.
+func (t *ThumbStore) Rekey(from, to string) {
+	if from == to {
+		return
+	}
+	for _, s := range sizes {
+		dst := t.Path(to, s)
+		if os.MkdirAll(filepath.Dir(dst), 0o755) == nil {
+			os.Rename(t.Path(from, s), dst)
+		}
+	}
 }
 
 func fit(w, h, limit int) (int, int) {

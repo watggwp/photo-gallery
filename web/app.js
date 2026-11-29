@@ -2,6 +2,8 @@
 
 // Pages:
 //   /admin/<key>       owner's page: every event, copy / re-randomize links, upload
+//   /admin/<key>/edit  edit one event (?path=): title, caption, cover, photos
+//   /admin/<key>/trash deleted events and photos: restore or delete for good
 //   /s/<token>         the page you share: full-screen cover of that event only
 //   /s/<token>/all     that event's photos by day
 // Tokens are random, so a link says nothing about the event, and re-randomizing
@@ -96,7 +98,9 @@ function route() {
   auth = id || '';
   if (kind === 's' && id && !sub) eventPage(url, id);
   else if (kind === 's' && id && sub === 'all') timelinePage(url, id, new URLSearchParams(location.search).get('photo'));
-  else if (kind === 'admin' && id) indexPage(url, id);
+  else if (kind === 'admin' && id && !sub) indexPage(url, id);
+  else if (kind === 'admin' && id && sub === 'edit') editPage(url, id, new URLSearchParams(location.search).get('path') || '');
+  else if (kind === 'admin' && id && sub === 'trash') trashPage(url, id);
   else showError(newPage(url), new Error('ไม่พบหน้านี้'));
 }
 
@@ -130,14 +134,55 @@ function showError(page, err) {
     h('p', {}, 'ถ้าได้ลิงก์มาจากคนอื่น ลองขอลิงก์ใหม่จากเจ้าของงาน')));
 }
 
-// ---------- owner's index ----------
+// ---------- owner pages ----------
 let shareBase = location.origin;
 let adminKey = '';
 const adminAPI = (p) => `/api/admin/${adminKey}/${p}`;
+const adminURL = (p = '') => `/admin/${adminKey}${p}`;
+const editURL = (path) => adminURL('/edit?path=' + encodeURIComponent(path));
+const post = (p, body) => api(adminAPI(p), { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
 
+// Share links must work on other devices, so never hand out "localhost".
+function setShareBase(urls) {
+  const local = ['localhost', '127.0.0.1', '[::1]'].includes(location.hostname);
+  shareBase = local && urls?.length ? urls[0] : location.origin;
+}
+
+// ask shows a modal dialog. onOk may throw to keep it open and show the error.
+// Resolves to onOk's result (or true), or false when cancelled.
+function ask({ title, body = [], ok = 'ตกลง', danger = false, onOk }) {
+  return new Promise((resolve) => {
+    const err = h('p', { class: 'error' });
+    const okBtn = h('button', { value: 'ok', class: 'btn ' + (danger ? 'danger' : 'primary') }, ok);
+    const form = h('form', { method: 'dialog' },
+      h('h3', {}, title), ...body, err,
+      h('div', { class: 'row' }, h('button', { value: 'cancel', formnovalidate: true, class: 'btn ghost' }, 'ยกเลิก'), okBtn));
+    const dlg = h('dialog', {}, form);
+    form.addEventListener('submit', async (e) => {
+      if (e.submitter?.value !== 'ok') return;
+      e.preventDefault();
+      okBtn.disabled = true;
+      try {
+        const r = onOk ? await onOk(form) : true;
+        resolve(r ?? true);
+        dlg.close();
+      } catch (x) {
+        err.textContent = x.message;
+      } finally {
+        okBtn.disabled = false;
+      }
+    });
+    dlg.addEventListener('close', () => { dlg.remove(); resolve(false); });
+    document.body.append(dlg);
+    dlg.showModal();
+    form.querySelector('input, textarea, select')?.focus();
+  });
+}
+
+// ----- index: all events -----
 async function indexPage(url, key) {
   const page = newPage(url);
-  page.isIndex = true;
+  page.refresh = route;
   adminKey = key;
   let data;
   try {
@@ -147,19 +192,19 @@ async function indexPage(url, key) {
   }
   if (current !== page) return;
   const list = data.events;
+  setShareBase(data.urls);
 
-  // Share links must work on other devices, so never hand out "localhost".
-  const local = ['localhost', '127.0.0.1', '[::1]'].includes(location.hostname);
-  shareBase = local && data.urls?.length ? data.urls[0] : location.origin;
-
-  setHeader([h('span', { class: 'brand' }, 'คลังรูป')], [button('＋', 'งานใหม่', () => openMkdir(), 'primary')]);
+  setHeader([h('span', { class: 'brand' }, 'คลังรูป')], [
+    h('a', { class: 'btn', href: adminURL('/trash'), 'data-link': '', title: 'ถังขยะ' }, '🗑', h('span', { class: 'label' }, 'ถังขยะ')),
+    button('＋', 'งานใหม่', () => openMkdir(), 'primary'),
+  ]);
   document.title = 'คลังรูป';
 
   const total = list.reduce((s, e) => s + e.count, 0);
   const els = [h('div', { class: 'head' },
     h('h1', {}, 'งานทั้งหมด'),
     h('p', { class: 'muted' }, `${num(list.length)} งาน · ${num(total)} รูป`),
-    list.length > 0 && h('p', { class: 'muted small' }, 'แต่ละงานมีลิงก์สุ่มของตัวเอง คนที่ได้ลิงก์จะเห็นเฉพาะงานนั้น · กด "สุ่มลิงก์ใหม่" แล้วลิงก์เก่าจะเปิดไม่ได้ทันที · ลากรูปมาวางบนการ์ดเพื่ออัปโหลด'),
+    list.length > 0 && h('p', { class: 'muted small' }, 'แต่ละงานมีลิงก์สุ่มของตัวเอง คนที่ได้ลิงก์จะเห็นเฉพาะงานนั้น · กด "แก้ไข" เพื่อเปลี่ยนชื่อ จัดการรูป ตั้งรูปปก · ลากรูปมาวางบนการ์ดเพื่ออัปโหลด'),
     h('p', { class: 'warn small' }, 'หน้านี้คือหน้าจัดการ อย่าส่งลิงก์ของหน้านี้ให้คนอื่น'))];
 
   if (!list.length) {
@@ -174,17 +219,19 @@ async function indexPage(url, key) {
 
 function eventCard(e) {
   const link = eventURL(e.token);
-  const meta = [e.count ? `${num(e.count)} รูป` : 'ยังไม่มีรูป', dayRange(e.first, e.last)].filter(Boolean).join(' · ');
+  const meta = [e.count ? `${num(e.count)} รูป` : 'ยังไม่มีรูป', e.hidden ? `ซ่อน ${num(e.hidden)}` : null, dayRange(e.first, e.last)].filter(Boolean).join(' · ');
   const card = h('div', { class: 'card' },
-    h('a', { class: 'cover', href: link, 'data-link': '' }, e.cover ? fadeImg(thumbSrc(e.cover)) : h('div', { class: 'nocover' }, 'ยังไม่มีรูป')),
+    h('a', { class: 'cover', href: editURL(e.path), 'data-link': '' }, e.cover ? fadeImg(thumbSrc(e.cover)) : h('div', { class: 'nocover' }, 'ยังไม่มีรูป')),
     h('div', { class: 'card-body' },
       e.parent && h('div', { class: 'card-parent', title: e.parent }, e.parent.replaceAll('/', ' / ') + ' /'),
-      h('a', { class: 'card-title', href: link, 'data-link': '', title: e.name }, e.name),
+      h('a', { class: 'card-title', href: editURL(e.path), 'data-link': '', title: e.title }, e.title),
+      e.title !== e.name && h('div', { class: 'card-folder', title: 'ชื่อโฟลเดอร์' }, '📁 ' + e.name),
       h('div', { class: 'muted card-meta' }, meta),
       h('div', { class: 'card-link', title: shareBase + link }, link),
       h('div', { class: 'card-actions' },
+        h('a', { class: 'btn small primary', href: editURL(e.path), 'data-link': '' }, 'แก้ไข'),
         h('button', { class: 'btn small', onclick: () => copyLink(shareBase + link) }, 'คัดลอกลิงก์'),
-        h('button', { class: 'btn small ghost', onclick: () => rotateLink(e) }, 'สุ่มลิงก์ใหม่'),
+        h('a', { class: 'btn small ghost', href: link, 'data-link': '' }, 'ดูหน้าปก'),
         h('button', { class: 'btn small ghost', onclick: () => pickFiles(e.path) }, 'อัปโหลด'))));
 
   // drop photos straight onto a card
@@ -203,21 +250,17 @@ function eventCard(e) {
   return card;
 }
 
-function rotateLink(e) {
-  $('rotateName').textContent = e.name;
-  $('rotateDialog').returnValue = '';
-  $('rotateDialog').showModal();
-  $('rotateDialog').onclose = async () => {
-    if ($('rotateDialog').returnValue !== 'ok') return;
-    try {
-      const r = await api(adminAPI('rotate?path=' + encodeURIComponent(e.path)), { method: 'POST' });
-      await route();
-      toast('สุ่มลิงก์ใหม่แล้ว ลิงก์เก่าเปิดไม่ได้แล้ว');
-      copyLink(shareBase + eventURL(r.token), true);
-    } catch (err) {
-      toast('เปลี่ยนลิงก์ไม่สำเร็จ: ' + err.message);
-    }
-  };
+async function rotateLink(path, title) {
+  const r = await ask({
+    title: 'สุ่มลิงก์ใหม่?',
+    body: [h('p', {}, 'งาน ', h('b', {}, title), ' จะได้ลิงก์ใหม่ และ', h('b', {}, 'ลิงก์เดิมจะเปิดไม่ได้อีก'), ' คนที่เคยได้ลิงก์เดิมไปต้องขอลิงก์ใหม่')],
+    ok: 'สุ่มลิงก์ใหม่',
+    onOk: () => api(adminAPI('rotate?path=' + encodeURIComponent(path)), { method: 'POST' }),
+  });
+  if (!r) return;
+  await route();
+  toast('สุ่มลิงก์ใหม่แล้ว ลิงก์เก่าเปิดไม่ได้แล้ว');
+  copyLink(shareBase + eventURL(r.token), true);
 }
 
 async function copyLink(text, quiet) {
@@ -243,6 +286,268 @@ async function copyLink(text, quiet) {
   input.select();
 }
 
+// ----- editor: one event -----
+const dtFmt = new Intl.DateTimeFormat('th-TH', { day: 'numeric', month: 'short', year: '2-digit', hour: '2-digit', minute: '2-digit' });
+const toLocalInput = (unix) => {
+  const d = new Date(unix * 1000);
+  const p = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}`;
+};
+
+async function editPage(url, key, path) {
+  const page = newPage(url);
+  page.refresh = route;
+  adminKey = key;
+  let data, folders;
+  try {
+    [data, folders] = await Promise.all([api(adminAPI('event?path=' + encodeURIComponent(path))), api(adminAPI('folders'))]);
+  } catch (err) {
+    return showError(page, err);
+  }
+  if (current !== page) return;
+  setShareBase(folders.urls);
+  const ev = data.event;
+  const link = shareBase + eventURL(data.token);
+  const shownTitle = ev.title || ev.name;
+  page.uploadPath = ev.path;
+  document.title = 'แก้ไข · ' + shownTitle;
+  setHeader([h('a', { class: 'back', href: adminURL(), 'data-link': '' }, '‹ งานทั้งหมด')], [
+    h('a', { class: 'btn', href: eventURL(data.token), 'data-link': '' }, '👁', h('span', { class: 'label' }, 'ดูหน้าปก')),
+    button('⧉', 'คัดลอกลิงก์', () => copyLink(link)),
+    button('↑', 'อัปโหลด', () => pickFiles(ev.path), 'primary'),
+  ]);
+
+  // ---- event details ----
+  const titleIn = h('input', { value: ev.title, placeholder: ev.name, maxlength: 200 });
+  const descIn = h('textarea', { rows: 2, maxlength: 2000, placeholder: 'เช่น ขอบคุณทุกคนที่มาร่วมงาน' });
+  descIn.value = ev.desc;
+  const saveDetails = async () => {
+    try {
+      await post('event/update', { path: ev.path, title: titleIn.value, desc: descIn.value });
+      toast('บันทึกแล้ว');
+      route();
+    } catch (err) { toast('บันทึกไม่สำเร็จ: ' + err.message); }
+  };
+  const details = h('section', { class: 'panel' },
+    h('h2', {}, 'ข้อมูลงาน'),
+    h('label', { class: 'field' }, h('span', {}, 'ชื่องานที่แสดง'), titleIn, h('small', { class: 'muted' }, 'ถ้าเว้นว่างจะใช้ชื่อโฟลเดอร์')),
+    h('label', { class: 'field' }, h('span', {}, 'คำบรรยายใต้ชื่องาน'), descIn),
+    h('div', { class: 'row-actions' }, h('button', { class: 'btn primary', onclick: saveDetails }, 'บันทึก')),
+    h('div', { class: 'subtle-row' },
+      h('span', { class: 'muted small' }, '📁 ', ev.path.replaceAll('/', ' / ')),
+      h('button', { class: 'btn small ghost', onclick: () => renameEvent(ev) }, 'เปลี่ยนชื่อโฟลเดอร์'),
+      h('button', { class: 'btn small ghost', onclick: () => rotateLink(ev.path, shownTitle) }, 'สุ่มลิงก์ใหม่'),
+      h('button', { class: 'btn small danger-ghost', onclick: () => deleteEvent(ev, shownTitle) }, 'ลบงานนี้')));
+
+  // ---- photos ----
+  const photos = ev.photos;
+  const selected = new Set();
+  let last = -1;
+  const count = h('span', { class: 'sel-count' });
+  const tools = h('div', { class: 'tools' });
+  const grid = h('div', { class: 'jrow egrid' });
+
+  const names = () => [...selected];
+  const act = async (action, body, msg) => {
+    try {
+      await post(action, { path: ev.path, names: names(), ...body });
+      if (msg) toast(msg);
+      route();
+    } catch (err) { toast('ไม่สำเร็จ: ' + err.message); }
+  };
+  const tool = (label, fn, opts = {}) => h('button', { class: 'btn small ' + (opts.cls || ''), onclick: fn, disabled: opts.disabled }, label);
+
+  const renderTools = () => {
+    const n = selected.size;
+    const sel = photos.filter((p) => selected.has(p.n));
+    const anyHidden = sel.some((p) => p.hidden), anyShown = sel.some((p) => !p.hidden);
+    count.textContent = n ? `เลือก ${num(n)} รูป` : `${num(photos.length)} รูป · กดที่รูปเพื่อเลือก (Shift = เลือกเป็นช่วง)`;
+    tools.replaceChildren(...[
+      count,
+      tool(n === photos.length ? 'ยกเลิกเลือก' : 'เลือกทั้งหมด', () => {
+        if (selected.size === photos.length) selected.clear(); else photos.forEach((p) => selected.add(p.n));
+        refreshSel();
+      }, { disabled: !photos.length }),
+      n > 0 && h('span', { class: 'tool-sep' }),
+      n > 0 && tool('↺ หมุนซ้าย', () => act('photos/rotate', { deg: -90 })),
+      n > 0 && tool('↻ หมุนขวา', () => act('photos/rotate', { deg: 90 })),
+      n === 1 && tool('★ ตั้งเป็นรูปปก', async () => {
+        try { await post('event/update', { path: ev.path, cover: names()[0] }); toast('ตั้งรูปปกแล้ว'); route(); } catch (err) { toast(err.message); }
+      }),
+      n > 0 && anyShown && tool('ซ่อนจากคนดู', () => act('photos/hide', { hidden: true }, 'ซ่อนแล้ว คนที่ได้ลิงก์จะไม่เห็นรูปเหล่านี้')),
+      n > 0 && anyHidden && tool('เลิกซ่อน', () => act('photos/hide', { hidden: false }, 'เลิกซ่อนแล้ว')),
+      n > 0 && tool('🕓 แก้วันที่', () => editDates(ev, sel)),
+      n > 0 && tool('ย้ายไปงานอื่น', () => movePhotos(ev, sel, folders.events)),
+      n > 0 && tool('ลบ', () => deletePhotos(ev, sel), { cls: 'danger-ghost' }),
+    ].filter(Boolean)); // replaceChildren would print `false` as text
+  };
+  const refreshSel = () => {
+    for (const el of grid.children) el.classList.toggle('sel', selected.has(el.dataset.n));
+    renderTools();
+  };
+
+  photos.forEach((p, i) => {
+    const isCover = p.k === ev.cover;
+    const tile = h('div', {
+      class: 'et' + (p.hidden ? ' hid' : ''), 'data-n': p.n, title: `${p.n}\n${dtFmt.format(new Date(p.taken * 1000))}${p.fixed ? ' (แก้แล้ว)' : ''}`,
+      style: `--ar:${(p.w / p.h).toFixed(4)}`,
+      onclick: (e) => {
+        if (e.shiftKey && last >= 0) {
+          const [a, b] = [Math.min(last, i), Math.max(last, i)];
+          for (let j = a; j <= b; j++) selected.add(photos[j].n);
+        } else if (selected.has(p.n)) selected.delete(p.n);
+        else selected.add(p.n);
+        last = i;
+        refreshSel();
+      },
+      ondblclick: () => openLightbox(photos, i),
+    },
+      fadeImg(thumbSrc(p.k), p.n),
+      h('span', { class: 'check' }, '✓'),
+      h('span', { class: 'badges' },
+        isCover && h('b', { class: 'badge cover' }, '★ ปก'),
+        p.hidden && h('b', { class: 'badge' }, 'ซ่อน'),
+        p.fixed && h('b', { class: 'badge' }, 'แก้วันที่')));
+    grid.append(tile);
+  });
+  renderTools();
+
+  page.el.replaceChildren(
+    h('div', { class: 'head' }, h('h1', {}, words(shownTitle)), h('p', { class: 'muted' }, `${num(photos.length)} รูป`)),
+    details,
+    h('section', { class: 'panel' },
+      h('h2', {}, 'รูปในงาน'),
+      h('div', { class: 'toolbar' }, tools),
+      photos.length ? grid : h('div', { class: 'empty' }, h('p', {}, 'ยังไม่มีรูป'), h('p', {}, 'กด ', h('b', {}, 'อัปโหลด'), ' หรือลากรูปมาวางที่หน้านี้')),
+      photos.length > 0 && h('p', { class: 'muted small' }, 'ดับเบิลคลิกที่รูปเพื่อดูรูปใหญ่ · การหมุน วันที่ และการซ่อน ไม่แก้ไฟล์ต้นฉบับ')));
+}
+
+async function renameEvent(ev) {
+  const input = h('input', { value: ev.name, required: true, maxlength: 200 });
+  const r = await ask({
+    title: 'เปลี่ยนชื่อโฟลเดอร์',
+    body: [h('p', { class: 'muted small' }, 'ลิงก์ที่แชร์ไปแล้วยังใช้ได้เหมือนเดิม'), input],
+    ok: 'เปลี่ยนชื่อ',
+    onOk: () => post('event/rename', { path: ev.path, name: input.value.trim() }),
+  });
+  if (r) {
+    toast('เปลี่ยนชื่อแล้ว');
+    history.replaceState(null, '', editURL(r.path));
+    route();
+  }
+}
+
+async function deleteEvent(ev, title) {
+  const ok = await ask({
+    title: 'ลบงานนี้?',
+    body: [h('p', {}, 'งาน ', h('b', {}, title), ` และรูปทั้งหมด ${num(ev.photos.length)} รูป (รวมงานย่อยข้างใน) จะถูกย้ายไปถังขยะ`),
+      h('p', {}, h('b', {}, 'ลิงก์ของงานนี้จะเปิดไม่ได้ทันที'), ' · กู้คืนได้จากหน้าถังขยะ (จะได้ลิงก์ใหม่)')],
+    ok: 'ย้ายไปถังขยะ', danger: true,
+    onOk: () => post('event/delete', { path: ev.path }),
+  });
+  if (ok) { toast('ย้ายงานไปถังขยะแล้ว'); navigate(adminURL()); }
+}
+
+async function deletePhotos(ev, sel) {
+  const ok = await ask({
+    title: `ลบ ${num(sel.length)} รูป?`,
+    body: [h('p', {}, 'รูปจะถูกย้ายไปถังขยะ กู้คืนได้จากหน้าถังขยะ')],
+    ok: 'ย้ายไปถังขยะ', danger: true,
+    onOk: () => post('photos/delete', { path: ev.path, names: sel.map((p) => p.n) }),
+  });
+  if (ok) { toast('ย้ายไปถังขยะแล้ว'); route(); }
+}
+
+async function movePhotos(ev, sel, events) {
+  const others = events.filter((e) => e.path !== ev.path);
+  if (!others.length) return toast('ยังไม่มีงานอื่นให้ย้ายไป');
+  const select = h('select', {}, others.map((e) => h('option', { value: e.path }, (e.parent ? e.parent.replaceAll('/', ' / ') + ' / ' : '') + e.title)));
+  const ok = await ask({
+    title: `ย้าย ${num(sel.length)} รูปไปงานอื่น`,
+    body: [h('label', { class: 'field' }, h('span', {}, 'ย้ายไปที่'), select)],
+    ok: 'ย้าย',
+    onOk: () => post('photos/move', { path: ev.path, names: sel.map((p) => p.n), to: select.value }),
+  });
+  if (ok) { toast('ย้ายแล้ว'); route(); }
+}
+
+async function editDates(ev, sel) {
+  const first = sel[0];
+  const mode = (v, label, checked) => h('label', { class: 'radio' }, h('input', { type: 'radio', name: 'mode', value: v, checked }), label);
+  const when = h('input', { type: 'datetime-local', value: toLocalInput(first.taken) });
+  const hours = h('input', { type: 'number', value: 0, step: 1, style: 'width:90px' });
+  const days = h('input', { type: 'number', value: 0, step: 1, style: 'width:90px' });
+  const ok = await ask({
+    title: `แก้วันที่ ${num(sel.length)} รูป`,
+    body: [
+      mode('set', 'ตั้งเป็นวันเวลานี้', true), h('div', { class: 'indent' }, when),
+      mode('shift', 'เลื่อนเวลา (เช่น นาฬิกากล้องตั้งผิด)', false),
+      h('div', { class: 'indent inline' }, days, ' วัน ', hours, ' ชั่วโมง ', h('small', { class: 'muted' }, '(ติดลบ = ถอยหลัง)')),
+      mode('reset', 'ใช้วันที่เดิมจากไฟล์รูป', false),
+    ],
+    ok: 'บันทึก',
+    onOk: (form) => {
+      const m = form.querySelector('input[name=mode]:checked').value;
+      if (m === 'set') {
+        const t = Math.floor(new Date(when.value).getTime() / 1000);
+        if (!t) throw new Error('กรุณาเลือกวันเวลา');
+        return post('photos/date', { path: ev.path, names: sel.map((p) => p.n), taken: t });
+      }
+      if (m === 'shift') {
+        const s = (+days.value || 0) * 86400 + (+hours.value || 0) * 3600;
+        if (!s) throw new Error('กรุณาใส่จำนวนวันหรือชั่วโมง');
+        return post('photos/date', { path: ev.path, names: sel.map((p) => p.n), shift: s });
+      }
+      return post('photos/date', { path: ev.path, names: sel.map((p) => p.n), reset: true });
+    },
+  });
+  if (ok) { toast('แก้วันที่แล้ว'); route(); }
+}
+
+// ----- trash -----
+async function trashPage(url, key) {
+  const page = newPage(url);
+  adminKey = key;
+  let items;
+  try {
+    items = await api(adminAPI('trash'));
+  } catch (err) {
+    return showError(page, err);
+  }
+  if (current !== page) return;
+  document.title = 'ถังขยะ';
+  setHeader([h('a', { class: 'back', href: adminURL(), 'data-link': '' }, '‹ งานทั้งหมด')],
+    items.length ? [button('✕', 'ล้างถังขยะ', () => purge('', `ทุกอย่างในถังขยะ (${num(items.length)} รายการ)`), 'danger')] : []);
+
+  const whenFmt = new Intl.DateTimeFormat('th-TH', { dateStyle: 'medium', timeStyle: 'short' });
+  const restore = async (it) => {
+    try {
+      const r = await post('trash/restore', { id: it.id });
+      toast(it.kind === 'event' ? 'กู้คืนงานแล้ว (ได้ลิงก์ใหม่)' : 'กู้คืนรูปแล้ว');
+      if (it.kind === 'event') navigate(editURL(r.path)); else route();
+    } catch (err) { toast('กู้คืนไม่สำเร็จ: ' + err.message); }
+  };
+  const purge = async (id, what) => {
+    const ok = await ask({
+      title: 'ลบถาวร?', body: [h('p', {}, what, ' จะถูกลบออกจากเครื่องถาวร ', h('b', {}, 'กู้คืนไม่ได้อีก'))],
+      ok: 'ลบถาวร', danger: true, onOk: () => post('trash/purge', { id }),
+    });
+    if (ok) { toast('ลบถาวรแล้ว'); route(); }
+  };
+
+  page.el.replaceChildren(
+    h('div', { class: 'head' }, h('h1', {}, 'ถังขยะ'), h('p', { class: 'muted' }, 'รูปและงานที่ลบจะอยู่ที่นี่จนกว่าจะกดลบถาวร (ไฟล์อยู่ในโฟลเดอร์ photos\\.trash)')),
+    items.length
+      ? h('section', { class: 'panel trash' }, items.map((it) => h('div', { class: 'trash-item' },
+          h('div', { class: 'trash-text' },
+            h('b', {}, it.kind === 'event' ? `งาน "${it.title}"` : `${num(it.files)} รูปจากงาน "${it.title}"`),
+            h('div', { class: 'muted small' }, `ลบเมื่อ ${whenFmt.format(new Date(it.when * 1000))}`, it.kind === 'event' ? ` · ${num(it.files)} รูป` : '', ` · เดิมอยู่ที่ ${it.path.replaceAll('/', ' / ')}`)),
+          h('div', { class: 'row-actions' },
+            h('button', { class: 'btn small primary', onclick: () => restore(it) }, 'กู้คืน'),
+            h('button', { class: 'btn small danger-ghost', onclick: () => purge(it.id, it.kind === 'event' ? `งาน "${it.title}"` : `${num(it.files)} รูป`) }, 'ลบถาวร')))))
+      : h('div', { class: 'empty' }, h('p', {}, 'ถังขยะว่าง')));
+}
+
 // ---------- event page: full-screen cover with a moving, tilted photo wall ----------
 async function eventPage(url, token) {
   const page = newPage(url);
@@ -264,6 +569,7 @@ async function eventPage(url, token) {
     h('div', { class: 'front-inner' },
       range && h('div', { class: 'eyebrow' }, range),
       h('h1', { class: 'hero-title' }, words(info.name)),
+      info.desc && h('p', { class: 'hero-desc' }, info.desc),
       h('p', { class: 'hero-meta' }, info.count ? `${num(info.count)} รูป` : 'ยังไม่มีรูปในงานนี้'),
       info.count > 0 && h('div', { class: 'cta' }, h('a', { class: 'btn primary big', href: timelineURL(token), 'data-link': '' }, 'ดูรูปทั้งหมด →'))));
 
@@ -275,7 +581,7 @@ async function eventPage(url, token) {
 // ---------- cover wall ----------
 // How much motion this device can afford:
 //   full  – CSS animation on the compositor, 3D tilt (devices with a real GPU)
-//   lite  – same look, fewer/larger rows, moved by JS at ~24fps (no GPU, weak CPU)
+//   lite  – same look drawn into a half-resolution canvas at 24fps (no GPU, weak CPU)
 //   still – tilted wall that doesn't drift; photos still fade in and out
 //           (reduced-motion setting, data saver)
 // ?motion=full|lite|still in the URL forces a mode (for testing).
@@ -699,7 +1005,7 @@ $('lightbox').addEventListener('touchend', (e) => {
   if (Math.abs(dx) > 50) step(dx < 0 ? 1 : -1);
 });
 
-// ---------- upload (index page only) ----------
+// ---------- upload (owner pages) ----------
 const SUPPORTED = /\.(jpe?g|png|gif|webp|heic|heif)$/i;
 const hasFiles = (e) => [...(e.dataTransfer?.types || [])].includes('Files');
 let uploadTarget = '';
@@ -707,7 +1013,12 @@ let uploading = false;
 
 // stop the browser from opening a photo dropped outside a card
 addEventListener('dragover', (e) => { if (hasFiles(e)) e.preventDefault(); });
-addEventListener('drop', (e) => { if (hasFiles(e)) e.preventDefault(); });
+addEventListener('drop', (e) => {
+  if (!hasFiles(e)) return;
+  const handled = e.defaultPrevented; // a card on the index page already took it
+  e.preventDefault();
+  if (!handled && current?.uploadPath) uploadFiles(current.uploadPath, e.dataTransfer.files); // editor page
+});
 
 function pickFiles(path) {
   uploadTarget = path;
@@ -755,7 +1066,7 @@ async function uploadFiles(path, fileList) {
       saved += r.saved;
     }
     toast(`อัปโหลดแล้ว ${num(saved)} รูป` + (rejected ? ` (ข้าม ${num(rejected)} ไฟล์ที่ไม่รองรับ)` : ''));
-    if (current?.isIndex) route();
+    current?.refresh?.();
   } catch (err) {
     toast('อัปโหลดไม่สำเร็จ: ' + err.message);
   } finally {

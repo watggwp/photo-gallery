@@ -1,0 +1,8 @@
+# build output
+*.exe
+
+# runtime data: thumbnails, cache, and secret links (shares.json holds the admin key)
+data/
+
+# your photos
+photos/

@@ -1,0 +1,69 @@
+<!doctype html>
+<html lang="th">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="dark">
+<meta name="referrer" content="no-referrer">
+<meta name="robots" content="noindex">
+<title>คลังรูป</title>
+<link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+<header class="top">
+  <div class="head-left" id="headLeft"></div>
+  <div class="actions" id="actions"></div>
+</header>
+
+<main id="app"></main>
+
+<div class="lightbox" id="lightbox" hidden>
+  <img class="lb-img" id="lbImg" alt="">
+  <button class="lb-btn lb-close" id="lbClose" aria-label="ปิด">✕</button>
+  <button class="lb-btn lb-prev" id="lbPrev" aria-label="รูปก่อนหน้า">‹</button>
+  <button class="lb-btn lb-next" id="lbNext" aria-label="รูปถัดไป">›</button>
+  <div class="lb-bar">
+    <span id="lbInfo"></span>
+    <a id="lbDownload" class="btn small" href="#">ดาวน์โหลดต้นฉบับ</a>
+  </div>
+</div>
+
+<dialog id="mkdirDialog">
+  <form method="dialog" id="mkdirForm">
+    <h3>สร้างงานใหม่</h3>
+    <p class="muted small">แต่ละงานจะได้ลิงก์ของตัวเอง · ใส่ / เพื่อสร้างงานย่อย เช่น งานแต่ง A/พิธีเช้า</p>
+    <input id="mkdirName" name="name" required autocomplete="off" placeholder="เช่น งานแต่ง คุณเอ & คุณบี">
+    <p class="error" id="mkdirError"></p>
+    <div class="row">
+      <button value="cancel" formnovalidate class="btn ghost">ยกเลิก</button>
+      <button value="ok" class="btn primary">สร้าง</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="rotateDialog">
+  <form method="dialog">
+    <h3>สุ่มลิงก์ใหม่?</h3>
+    <p>งาน <b id="rotateName"></b> จะได้ลิงก์ใหม่ และ<b>ลิงก์เดิมจะเปิดไม่ได้อีก</b> คนที่เคยได้ลิงก์เดิมไปต้องขอลิงก์ใหม่</p>
+    <div class="row">
+      <button value="cancel" class="btn ghost">ยกเลิก</button>
+      <button value="ok" class="btn primary">สุ่มลิงก์ใหม่</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="linkDialog">
+  <form method="dialog">
+    <h3>ลิงก์ของงานนี้</h3>
+    <p class="muted small">กด Ctrl+C (หรือกดค้างแล้วเลือกคัดลอกบนมือถือ) แล้วส่งให้คนอื่นได้เลย</p>
+    <input id="linkInput" readonly>
+    <div class="row"><button value="close" class="btn primary">ปิด</button></div>
+  </form>
+</dialog>
+
+<input type="file" id="fileInput" multiple accept=".jpg,.jpeg,.png,.gif,.webp,.heic,.heif,image/jpeg,image/png,image/gif,image/webp,image/heic,image/heif" hidden>
+<div class="toast" id="toast" hidden><span id="toastText"></span><div class="bar"><i id="toastBar"></i></div></div>
+
+<script src="/static/app.js"></script>
+</body>
+</html>

@@ -222,7 +222,7 @@ func TestEditing(t *testing.T) {
 		{"photos/move", map[string]any{"path": "งาน B", "names": []string{"wide.jpg"}, "to": "../x"}},
 		{"event/rename", map[string]any{"path": "งาน B", "name": "a/b"}},
 		{"event/rename", map[string]any{"path": "งาน B", "name": "ชื่อล่าสุด"}}, // taken
-		{"event/delete", map[string]any{"path": ""}},                        // root
+		{"event/delete", map[string]any{"path": ""}},                            // root
 		{"trash/restore", map[string]any{"id": "../../etc"}},
 	} {
 		if code, _ := do("POST", admin+c.action, c.body); code != 400 {

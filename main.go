@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"time"
 )
 
@@ -20,6 +21,7 @@ func main() {
 	data := flag.String("data", "data", "โฟลเดอร์เก็บ cache และรูปย่อ")
 	addr := flag.String("addr", ":8080", "address/port ที่เปิดเว็บ")
 	rescan := flag.Duration("rescan", time.Minute, "สแกนหารูปใหม่ทุกๆ กี่นาที")
+	workers := flag.Int("workers", 0, "จำนวนรูปที่สร้างรูปย่อพร้อมกัน (0 = เลือกตาม RAM และ CPU)")
 	flag.Parse()
 
 	root, err := filepath.Abs(*photos)
@@ -30,6 +32,14 @@ func main() {
 	must(os.MkdirAll(dataDir, 0o755))
 
 	lib := NewLibrary(root, dataDir)
+	plan := planMemory(totalMemory(), runtime.NumCPU())
+	if *workers > 0 {
+		plan.Workers = *workers
+	}
+	_, envLimit := os.LookupEnv("GOMEMLIMIT")
+	plan.apply(lib.thumbs, envLimit)
+	log.Printf("RAM เครื่อง %s · สร้างรูปย่อพร้อมกัน %d รูป · เพดานหน่วยความจำ %d MB",
+		ramText(plan.Total), plan.Workers, plan.Limit>>20)
 	start := time.Now()
 	must(lib.Scan())
 	n, f := lib.Stats()
@@ -79,6 +89,13 @@ func lanIPs() []string {
 		}
 	}
 	return out
+}
+
+func ramText(b uint64) string {
+	if b == 0 {
+		return "ไม่ทราบ"
+	}
+	return fmt.Sprintf("%.1f GB", float64(b)/(1<<30))
 }
 
 func must(err error) {

@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -32,7 +33,8 @@ var heicSem = make(chan struct{}, 2)
 // data/thumbs/ab/abcdef0123456789_w.jpg (cover wall), _t.jpg (grid) and _l.jpg (viewer).
 type ThumbStore struct {
 	dir      string
-	sem      chan struct{} // caps concurrent decodes (each can use 100MB+ for big photos)
+	workers  int           // background generation runs this many photos at once
+	sem      chan struct{} // caps all concurrent decodes (background + page requests)
 	mu       sync.Mutex
 	inflight map[string]*call
 	warming  atomic.Bool
@@ -50,7 +52,17 @@ type thumbJob struct {
 }
 
 func NewThumbStore(dir string) *ThumbStore {
-	return &ThumbStore{dir: dir, sem: make(chan struct{}, max(2, runtime.NumCPU())), inflight: map[string]*call{}}
+	t := &ThumbStore{dir: dir, inflight: map[string]*call{}}
+	t.SetWorkers(max(1, runtime.NumCPU()-1))
+	return t
+}
+
+// SetWorkers sets how many photos are processed at once (see planMemory).
+// Call it before the first scan. Page requests may add one more on top.
+func (t *ThumbStore) SetWorkers(n int) {
+	t.workers = max(1, n)
+	t.sem = make(chan struct{}, t.workers+1)
+	heicSem = make(chan struct{}, min(2, t.workers)) // HEIC decoding is the hungriest
 }
 
 func (t *ThumbStore) Path(key, size string) string {
@@ -130,7 +142,7 @@ func (t *ThumbStore) Warm(jobs []thumbJob, prune bool) {
 	ch := make(chan thumbJob)
 	var wg sync.WaitGroup
 	var failed atomic.Int32
-	for range max(1, runtime.NumCPU()-1) { // leave room for on-demand requests
+	for range t.workers {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
@@ -147,6 +159,7 @@ func (t *ThumbStore) Warm(jobs []thumbJob, prune bool) {
 	}
 	close(ch)
 	wg.Wait()
+	debug.FreeOSMemory() // hand the decode buffers back to the system right away
 	log.Printf("สร้างรูปย่อเสร็จ %d รูป ใช้เวลา %v", len(missing)-int(failed.Load()), time.Since(start).Round(time.Second))
 }
 
@@ -208,7 +221,7 @@ func generate(src string, orient, rot int, out func(size string) string) error {
 	thumb := scaleTo(large, tw, th, draw.CatmullRom)
 	ww, wh := fit(tw, th, wallMax)
 	wall := scaleTo(thumb, ww, wh, draw.CatmullRom)
-	if err := writeJPEG(out("l"), large, 85); err != nil {
+	if err := writeJPEG(out("l"), large, 80); err != nil {
 		return err
 	}
 	if err := writeJPEG(out("w"), wall, 72); err != nil {

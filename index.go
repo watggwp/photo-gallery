@@ -176,7 +176,7 @@ func makeKey(rel string, size, mtime int64, rot int) string {
 	return hex.EncodeToString(h.Sum(nil)[:8])
 }
 
-func normRot(r int) int { return ((r%360)+360)%360/90*90 }
+func normRot(r int) int { return ((r % 360) + 360) % 360 / 90 * 90 }
 
 type candidate struct {
 	abs, rel    string

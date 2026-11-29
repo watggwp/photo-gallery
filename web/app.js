@@ -61,6 +61,19 @@ function fadeImg(src, alt = '') {
   return img;
 }
 
+// gridImg picks the smallest stored size that is still sharp for this screen:
+// plain screens get the 480px "w" image, high-density screens (phones,
+// retina laptops) the 720px "t" one. rowH is the row height in CSS px on
+// desktop / mobile; tiles may stretch up to ~40% to fill a row.
+function gridImg(p, rowDesktop, rowMobile) {
+  const img = fadeImg(thumbSrc(p.k), p.n);
+  const widthAt = (limit) => (p.w >= p.h ? Math.min(limit, p.w) : Math.round(Math.min(limit, p.h) * p.w / p.h));
+  const ar = p.w / p.h;
+  img.srcset = `${wallSrc(p.k)} ${widthAt(480)}w, ${thumbSrc(p.k)} ${widthAt(720)}w`;
+  img.sizes = `(max-width: 640px) ${Math.round(ar * rowMobile * 1.4)}px, ${Math.round(ar * rowDesktop * 1.4)}px`;
+  return img;
+}
+
 // Only break lines at the spaces the user typed (Thai has none between words).
 const words = (s) => s.split(' ').flatMap((w, i) => [i ? ' ' : null, h('span', { class: 'w' }, w)]);
 
@@ -402,7 +415,7 @@ async function editPage(url, key, path) {
       },
       ondblclick: () => openLightbox(photos, i),
     },
-      fadeImg(thumbSrc(p.k), p.n),
+      gridImg(p, 150, 96),
       h('span', { class: 'check' }, '✓'),
       h('span', { class: 'badges' },
         isCover && h('b', { class: 'badge cover' }, '★ ปก'),
@@ -921,7 +934,7 @@ async function timelinePage(url, token, focusKey) {
           h('a', {
             class: 'jt', href: largeSrc(p.k), 'data-key': p.k, title: p.n, style: `--ar:${(p.w / p.h).toFixed(4)}`,
             onclick: (e) => { if (e.button || e.ctrlKey || e.metaKey) return; e.preventDefault(); openLightbox(all, index.get(p.k)); },
-          }, fadeImg(thumbSrc(p.k), p.n))))));
+          }, gridImg(p, 220, 130))))));
     }
   }
   page.el.replaceChildren(...els);

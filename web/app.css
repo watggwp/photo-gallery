@@ -152,6 +152,9 @@ a.wtile:hover img { filter: brightness(1.2); }
 .sub-meta { font-size: 12px; color: var(--muted); }
 .hint { color: var(--muted); margin-top: 22px; line-height: 1.7; }
 .hint code { background: rgba(255, 255, 255, .08); padding: 2px 6px; border-radius: 4px; color: var(--text); }
+.stage.still .track { animation: none; }
+.wall-canvas { position: absolute; inset: 0; width: 100%; height: 100%; }
+.stage.paused .track { animation-play-state: paused; }
 @media (prefers-reduced-motion: reduce) { .track { animation-play-state: paused; } }
 
 /* ---- timeline ---- */
@@ -213,3 +216,4 @@ dialog .row { display: flex; justify-content: flex-end; gap: 8px; margin-top: 16
   .day-head { top: 49px; }
   .lb-prev, .lb-next { display: none; }
 }
+

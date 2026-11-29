@@ -179,6 +179,32 @@ func TestLibrary(t *testing.T) {
 		t.Fatalf("orientation wrong: top=%v bottom=%v", top, bottom)
 	}
 
+	// Cover-wall size: small, same orientation; caches from before it existed
+	// get it derived from the thumbnail.
+	checkWall := func() {
+		t.Helper()
+		f, err := os.Open(lib.thumbs.Path(p.Key, "w"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer f.Close()
+		cfg, err := jpeg.DecodeConfig(f)
+		if err != nil || cfg.Width != 200 || cfg.Height != 400 { // 200x400 already fits in 480
+			t.Fatalf("wall image %dx%d %v", cfg.Width, cfg.Height, err)
+		}
+	}
+	checkWall()
+	if err := os.Remove(lib.thumbs.Path(p.Key, "w")); err != nil {
+		t.Fatal(err)
+	}
+	if err := lib.thumbs.Ensure(p, lib.Abs(p)); err != nil {
+		t.Fatal(err)
+	}
+	checkWall()
+	if w, h := fit(2400, 1600, wallMax); w != 480 || h != 320 {
+		t.Fatalf("fit = %dx%d", w, h)
+	}
+
 	// A rescan uses the cache and a fresh library loads it from disk.
 	lib2 := NewLibrary(root, data)
 	if len(lib2.cache) != 43 { // 42 photos + the broken one

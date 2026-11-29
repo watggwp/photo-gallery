@@ -31,6 +31,7 @@ function h(tag, attrs = {}, ...kids) {
 let auth = '';
 const eventURL = (t) => '/s/' + t;
 const timelineURL = (t, key) => '/s/' + t + '/all' + (key ? '?photo=' + key : '');
+const wallSrc = (k) => `/img/${auth}/${k}/w`;
 const thumbSrc = (k) => `/img/${auth}/${k}/t`;
 const largeSrc = (k) => `/img/${auth}/${k}/l`;
 const origSrc = (k) => `/img/${auth}/${k}/o`;
@@ -271,111 +272,315 @@ async function eventPage(url, token) {
   page.unmount = () => wall?.stop();
 }
 
-// PhotoWall: several rows of random photos on a tilted 3D plane. Rows drift
-// left and right alternately forever; every few seconds one photo is swapped
-// for another random one so the wall keeps changing.
+// ---------- cover wall ----------
+// How much motion this device can afford:
+//   full  – CSS animation on the compositor, 3D tilt (devices with a real GPU)
+//   lite  – same look, fewer/larger rows, moved by JS at ~24fps (no GPU, weak CPU)
+//   still – tilted wall that doesn't drift; photos still fade in and out
+//           (reduced-motion setting, data saver)
+// ?motion=full|lite|still in the URL forces a mode (for testing).
+function motionTier() {
+  const forced = new URLSearchParams(location.search).get('motion');
+  if (['full', 'lite', 'still'].includes(forced)) return forced;
+  if (matchMedia('(prefers-reduced-motion: reduce)').matches || navigator.connection?.saveData) return 'still';
+  const weak = (navigator.deviceMemory && navigator.deviceMemory <= 2) || (navigator.hardwareConcurrency && navigator.hardwareConcurrency <= 2);
+  return weak || softwareRendering() ? 'lite' : 'full';
+}
+
+// Chrome/Edge without a usable GPU render through SwiftShader / WARP / llvmpipe.
+function softwareRendering() {
+  try {
+    const gl = document.createElement('canvas').getContext('webgl', { failIfMajorPerformanceCaveat: true });
+    if (!gl) return true; // the browser itself says graphics would be slow
+    const info = gl.getExtension('WEBGL_debug_renderer_info');
+    const renderer = info ? gl.getParameter(info.UNMASKED_RENDERER_WEBGL) : '';
+    gl.getExtension('WEBGL_lose_context')?.loseContext();
+    return /swiftshader|llvmpipe|softpipe|basic render|microsoft basic|software/i.test(renderer);
+  } catch {
+    return true;
+  }
+}
+
+const TIERS = {
+  // rowFrac: row height as share of screen height; spread / depth: plane width / height vs screen
+  full: { rowFrac: 0.24, rowMin: 130, rowMax: 300, spread: 2.2, depth: 2, maxRows: 10, swapMs: 2200 },
+  lite: { rowFrac: 0.3, rowMin: 140, rowMax: 320, spread: 2.0, depth: 2.7, maxRows: 10, swapMs: 3000, fps: 24 },
+  still: { rowFrac: 0.3, rowMin: 140, rowMax: 320, spread: 2.0, depth: 2.7, maxRows: 10, swapMs: 4000 },
+};
+const WALL_UNIQUE = 48; // distinct photos on the wall at any moment
+
+// PhotoWall: rows of random photos on a tilted 3D plane, drifting left and
+// right alternately. Only WALL_UNIQUE distinct photos are on screen at once
+// (each repeated a few times); every few seconds one of them is replaced
+// everywhere by a fresh one, so memory and data stay flat however long it runs.
 class PhotoWall {
   constructor(token, linkFor) {
     this.token = token;
     this.linkFor = linkFor;
-    this.pool = [];
-    this.timer = null;
+    this.tier = motionTier();
+    this.shown = [];   // photos currently on the wall
+    this.reserve = []; // fetched, not yet shown
+    this.seed = randomSeed();
+    this.nextPage = 0;
     this.stopped = false;
     this.plane = h('div', { class: 'plane' });
     this.el = h('div', { class: 'stage', 'aria-hidden': 'true' }, this.plane);
+    this.onVisibility = () => this.el.classList.toggle('paused', document.hidden);
+  }
+
+  async fetchPage(n) {
+    const r = await api(`/api/s/${this.token}/feed?seed=${this.seed}&page=${this.nextPage}&n=${n}`);
+    if (r.done) { this.seed = randomSeed(); this.nextPage = 0; } else this.nextPage++;
+    return r.photos;
   }
 
   async start() {
-    const seed = randomSeed();
-    for (let page = 0; page < 3; page++) {
-      try {
-        const r = await api(`/api/s/${this.token}/feed?seed=${seed}&page=${page}&n=200`);
-        this.pool.push(...r.photos);
-        if (r.done) break;
-      } catch (err) {
-        toast('โหลดรูปไม่สำเร็จ: ' + err.message);
-        return;
-      }
+    try {
+      // The first page is exactly the wall's photos; later pages only refill the reserve.
+      this.shown = await this.fetchPage(WALL_UNIQUE);
+    } catch (err) {
+      toast('โหลดรูปไม่สำเร็จ: ' + err.message);
+      return;
     }
-    if (!this.pool.length || this.stopped) return;
+    if (!this.shown.length || this.stopped) return;
+    document.addEventListener('visibilitychange', this.onVisibility);
     this.build();
-    this.timer = setInterval(() => this.swapOne(), 2200);
+    if (this.tier === 'full') this.watchFrameRate();
   }
 
   stop() {
     this.stopped = true;
     clearInterval(this.timer);
+    cancelAnimationFrame(this.raf);
+    document.removeEventListener('visibilitychange', this.onVisibility);
   }
 
   build() {
+    clearInterval(this.timer);
+    cancelAnimationFrame(this.raf);
+    const cfg = TIERS[this.tier];
     const vw = innerWidth, vh = innerHeight;
-    const rowH = Math.round(Math.min(300, Math.max(130, vh * 0.24)));
+    const rowH = Math.round(Math.min(cfg.rowMax, Math.max(cfg.rowMin, vh * cfg.rowFrac)));
     const gap = Math.round(rowH * 0.08);
-    // The plane is tilted and seen in perspective, so it must be much bigger
-    // than the screen to cover every corner.
-    const planeW = Math.max(vw, vh) * 2.2;
-    const rows = Math.min(10, Math.max(4, Math.ceil((vh * 2) / (rowH + gap))));
+    // The plane is tilted and seen in perspective, so it must be bigger than
+    // the screen to cover every corner.
+    const planeW = Math.round(Math.max(vw, vh) * cfg.spread);
+    const rows = Math.min(cfg.maxRows, Math.max(4, Math.ceil((vh * cfg.depth) / (rowH + gap))));
+    this.geo = { rowH, gap, planeW };
+    this.el.className = 'stage ' + this.tier + (document.hidden ? ' paused' : '');
+    this.plane.replaceChildren();
+    this.canvas?.remove();
+    this.canvas = null;
+
+    // Each row: one "half" of tiles wide enough to cover the plane. It is shown
+    // twice in a row so moving by exactly one half loops seamlessly.
+    // Tiles refer to slots in this.shown, so a swap updates every copy.
+    this.rows = [];
+    let next = 0;
+    for (let r = 0; r < rows; r++) {
+      const items = [];
+      let width = 0;
+      while (width < planeW || items.length < 3) {
+        const i = next++ % this.shown.length;
+        const p = this.shown[i];
+        const w = Math.round((p.w / p.h) * rowH);
+        items.push({ i, w });
+        width += w + gap;
+        if (items.length > 60) break;
+      }
+      const speed = 22 + ((r * 7) % 4) * 6; // px per second, slightly different per row
+      this.rows.push({ items, half: width, speed, dir: r % 2 ? 1 : -1, off: Math.random() * width });
+    }
+
+    if (this.tier === 'lite') this.buildCanvas();
+    else this.buildDOM();
+    this.timer = setInterval(() => this.swapOne(), cfg.swapMs);
+  }
+
+  // full / still: real DOM tiles on a CSS 3D plane (crisp, clickable)
+  buildDOM() {
+    const { rowH, gap, planeW } = this.geo;
     this.plane.style.width = planeW + 'px';
     this.plane.style.setProperty('--rowh', rowH + 'px');
     this.plane.style.setProperty('--gap', gap + 'px');
-
-    let next = 0;
-    const take = () => this.pool[next++ % this.pool.length];
-    for (let r = 0; r < rows; r++) {
-      // Fill one half of the track until it is wider than the plane, then
-      // repeat it so translating by -50% loops seamlessly.
-      const half = [];
-      let width = 0;
-      while (width < planeW || half.length < 3) {
-        const p = take();
-        half.push(p);
-        width += (p.w / p.h) * rowH + gap;
-        if (half.length > 60) break;
+    for (const row of this.rows) {
+      const tiles = [...row.items, ...row.items].map((it) => this.tile(this.shown[it.i], it.w));
+      const track = h('div', { class: 'track' }, tiles);
+      if (this.tier === 'full') {
+        const dur = row.half / row.speed;
+        track.style.animationDuration = dur + 's';
+        track.style.animationDelay = -Math.random() * dur + 's';
+      } else {
+        track.style.transform = `translate3d(${(row.dir < 0 ? -row.off : row.off - row.half).toFixed(1)}px,0,0)`;
       }
-      const track = h('div', { class: 'track' }, [...half, ...half].map((p) => this.tile(p, rowH)));
-      const speed = 22 + ((r * 7) % 4) * 6; // px per second, slightly different per row
-      track.style.animationDuration = width / speed + 's';
-      track.style.animationDelay = -Math.random() * (width / speed) + 's';
-      this.plane.append(h('div', { class: 'wall-row' + (r % 2 ? ' rev' : '') }, track));
+      this.plane.append(h('div', { class: 'wall-row' + (row.dir > 0 ? ' rev' : '') }, track));
     }
   }
 
-  tile(p, rowH) {
-    const img = fadeImg(thumbSrc(p.k));
+  tile(p, w) {
+    const img = fadeImg(wallSrc(p.k));
     img.loading = 'eager';
-    return h('a', { class: 'wtile', 'data-k': p.k, href: this.linkFor(p.k), 'data-link': '', tabindex: '-1', style: `width:${Math.round((p.w / p.h) * rowH)}px` }, img);
+    return h('a', { class: 'wtile', 'data-k': p.k, href: this.linkFor(p.k), 'data-link': '', tabindex: '-1', style: `width:${w}px` }, img);
   }
 
-  swapOne() {
-    if (document.hidden || this.pool.length < 8) return;
-    const tiles = this.plane.querySelectorAll('.wtile');
-    const t = tiles[Math.floor(Math.random() * tiles.length)];
-    const shownNow = new Set([...tiles].map((x) => x.dataset.k));
-    let p;
-    for (let i = 0; i < 10; i++) {
-      p = this.pool[Math.floor(Math.random() * this.pool.length)];
-      if (!shownNow.has(p.k)) break;
+  // lite: without a GPU the browser re-composites the big tilted DOM layers on
+  // the CPU every frame (measured ~1.5 cores). Drawing the same wall into a
+  // half-resolution canvas costs a fraction of that; the dark shade on top
+  // hides the softer image.
+  buildCanvas() {
+    const scale = 0.5;
+    const cv = (this.canvas = h('canvas', { class: 'wall-canvas' }));
+    cv.width = Math.max(1, Math.round(innerWidth * scale));
+    cv.height = Math.max(1, Math.round(innerHeight * scale));
+    this.el.append(cv);
+    this.ctx = cv.getContext('2d', { alpha: false });
+    this.slots = this.shown.map((p) => this.loadSlot(p));
+    const fps = TIERS.lite.fps;
+    let last = performance.now();
+    let slow = 0, frames = 0;
+    const tick = (now) => {
+      if (this.stopped || this.canvas !== cv) return;
+      this.raf = requestAnimationFrame(tick);
+      if (document.hidden) { last = now; return; }
+      const dt = now - last;
+      if (dt < 1000 / fps - 4) return;
+      last = now;
+      // if even this can't keep up (several frames in a row under ~8fps), stop moving
+      slow = dt > 120 ? slow + 1 : 0;
+      if (++frames > 20 && slow > 4) return this.downgrade('still');
+      for (const row of this.rows) row.off = (row.off + row.speed * Math.min(dt, 200) / 1000) % row.half;
+      this.drawCanvas(now);
+    };
+    this.raf = requestAnimationFrame(tick);
+  }
+
+  loadSlot(p, before) {
+    const s = { p, img: new Image(), ready: false, prev: before?.ready ? before.img : null, t0: 0 };
+    s.img.onload = () => { s.ready = true; s.t0 = performance.now(); };
+    s.img.src = wallSrc(p.k);
+    return s;
+  }
+
+  drawCanvas(now) {
+    const { rowH, gap, planeW } = this.geo;
+    const ctx = this.ctx, cv = this.canvas;
+    const scale = cv.width / innerWidth;
+    // same look as the CSS plane: rotateX(38deg) seen from 1100px, pushed back 260px, turned -14deg
+    const tilt = (38 * Math.PI) / 180, cosT = Math.cos(tilt), sinT = Math.sin(tilt);
+    const persp = 1100, push = 260, turn = (-14 * Math.PI) / 180;
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.fillStyle = '#08080a';
+    ctx.fillRect(0, 0, cv.width, cv.height);
+    const n = this.rows.length;
+    this.rows.forEach((row, r) => {
+      const y = (r - (n - 1) / 2) * (rowH + gap); // row centre on the plane
+      const s = persp / (persp + push - y * sinT); // farther rows (top) are smaller
+      ctx.setTransform(1, 0, 0, 1, 0, 0);
+      ctx.translate(cv.width / 2, cv.height / 2);
+      ctx.rotate(turn);
+      ctx.scale(scale * s, scale * s);
+      ctx.translate(0, y * cosT);
+      ctx.scale(1, cosT); // tilted rows look shorter
+      // far rows are scaled down, so draw them longer to still reach the corners;
+      // anything outside the canvas is clipped for free
+      const reach = planeW / 2 / s;
+      let x = -planeW / 2 - (row.dir < 0 ? row.off : row.half - row.off);
+      while (x > -reach) x -= row.half; // step back whole halves to keep the pattern aligned
+      for (let k = 0; x < reach; k++) {
+        const it = row.items[k % row.items.length];
+        if (x + it.w > -reach) this.drawSlot(this.slots[it.i], x, -rowH / 2, it.w, rowH, now);
+        x += it.w + gap;
+      }
+    });
+  }
+
+  drawSlot(s, x, y, w, h, now) {
+    const ctx = this.ctx;
+    const a = s.ready ? Math.min(1, (now - s.t0) / 700) : 0;
+    if (a < 1) {
+      if (s.prev) cover(ctx, s.prev, x, y, w, h);
+      else { ctx.fillStyle = '#1c1c22'; ctx.fillRect(x, y, w, h); }
     }
-    // Each track is two identical halves; change the tile and its twin together
-    // so the loop seam stays invisible. Widths stay fixed (the new photo is cropped).
-    const kids = [...t.parentElement.children];
-    const i = kids.indexOf(t), n = kids.length / 2;
-    const pair = [t, kids[i < n ? i + n : i - n]];
+    if (a > 0) {
+      ctx.globalAlpha = a;
+      cover(ctx, s.img, x, y, w, h);
+      ctx.globalAlpha = 1;
+    }
+    if (a >= 1) s.prev = null;
+  }
+
+  // full mode: if the device turns out not to keep up, switch to lite.
+  // Two slow 2-second samples in a row are needed, so a passing hiccup
+  // (another app, images still decoding) doesn't downgrade a capable device.
+  watchFrameRate() {
+    const sample = () => new Promise((resolve) => {
+      let frames = 0;
+      const t0 = performance.now();
+      const count = (now) => {
+        if (this.stopped) return resolve(Infinity);
+        frames++;
+        if (now - t0 < 2000) return requestAnimationFrame(count);
+        resolve(document.hidden ? Infinity : frames / ((now - t0) / 1000));
+      };
+      requestAnimationFrame(count);
+    });
+    setTimeout(async () => {
+      if (this.stopped || document.hidden) return;
+      if ((await sample()) < 40 && (await sample()) < 40) this.downgrade('lite');
+    }, 2500); // let the first images decode before judging
+  }
+
+  downgrade(tier) {
+    if (this.stopped || this.tier === tier) return;
+    this.tier = tier;
+    this.build();
+  }
+
+  async swapOne() {
+    if (document.hidden || this.stopped) return;
+    if (this.reserve.length < 2 && !this.refilling) {
+      this.refilling = true;
+      try {
+        const onWall = new Set(this.shown.map((p) => p.k));
+        this.reserve.push(...(await this.fetchPage(12)).filter((p) => !onWall.has(p.k)));
+      } catch {} finally { this.refilling = false; }
+    }
+    const next = this.reserve.shift();
+    if (!next || this.stopped) return; // event has no more photos than the wall shows
+    // Replace one photo everywhere it appears, so the number of distinct
+    // images (and decoded memory) on the wall never grows.
+    const i = Math.floor(Math.random() * this.shown.length);
+    const old = this.shown[i];
+    this.shown[i] = next;
+    if (this.canvas) {
+      this.slots[i] = this.loadSlot(next, this.slots[i]);
+      return;
+    }
+    const tiles = [...this.plane.querySelectorAll(`.wtile[data-k="${old.k}"]`)];
     const pre = new Image();
     pre.onload = () => {
-      pair.forEach((x) => x.querySelector('img').classList.remove('in'));
+      tiles.forEach((x) => x.querySelector('img').classList.remove('in'));
       setTimeout(() => {
-        for (const x of pair) {
-          x.dataset.k = p.k;
-          x.setAttribute('href', this.linkFor(p.k));
+        for (const x of tiles) {
+          x.dataset.k = next.k;
+          x.setAttribute('href', this.linkFor(next.k));
           const img = x.querySelector('img');
           img.src = pre.src;
           img.classList.add('in');
         }
       }, 700);
     };
-    pre.src = thumbSrc(p.k);
+    pre.src = wallSrc(next.k);
   }
+}
+
+// draw img into the box, cropped to fill it (like object-fit: cover)
+function cover(ctx, img, x, y, w, h) {
+  const iw = img.naturalWidth, ih = img.naturalHeight;
+  if (!iw || !ih) return;
+  let sx = 0, sy = 0, sw = iw, sh = ih;
+  if (iw / ih > w / h) { sw = ih * (w / h); sx = (iw - sw) / 2; } else { sh = iw * (h / w); sy = (ih - sh) / 2; }
+  ctx.drawImage(img, sx, sy, sw, sh, x, y, w, h);
 }
 
 // ---------- timeline page ----------

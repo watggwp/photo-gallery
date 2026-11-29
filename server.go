@@ -170,7 +170,7 @@ func (s *Server) timeline(w http.ResponseWriter, r *http.Request, p string) {
 	writeJSON(w, r, map[string]any{"name": t.Name, "days": t.Days})
 }
 
-// image serves /img/{auth}/{key}/t (thumbnail), /l (viewer size) and /o (original).
+// image serves /img/{auth}/{key}/w (cover wall), /t (thumbnail), /l (viewer size) and /o (original).
 // A share token only unlocks photos of its own event. Keys change whenever a
 // file changes, so responses can be cached forever.
 func (s *Server) image(w http.ResponseWriter, r *http.Request) {
@@ -188,7 +188,7 @@ func (s *Server) image(w http.ResponseWriter, r *http.Request) {
 	abs := s.lib.Abs(p)
 	file := abs
 	switch size := r.PathValue("size"); size {
-	case "t", "l":
+	case "w", "t", "l":
 		if err := s.lib.thumbs.Ensure(p, abs); err != nil {
 			log.Printf("สร้างรูปย่อไม่ได้ %s: %v", p.Rel, err)
 			httpError(w, 500, "สร้างรูปย่อไม่ได้")

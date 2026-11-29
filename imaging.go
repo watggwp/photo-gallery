@@ -18,14 +18,18 @@ import (
 )
 
 const (
+	wallMax  = 480  // longest side of the small images on the moving cover wall
 	thumbMax = 720  // longest side of the grid thumbnail
 	largeMax = 2048 // longest side of the viewer image
 )
 
+// sizes produced for every photo: w (cover wall), t (grid), l (viewer)
+var sizes = []string{"w", "t", "l"}
+
 var heicSem = make(chan struct{}, 2)
 
 // ThumbStore creates and caches resized JPEGs on disk:
-// data/thumbs/ab/abcdef0123456789_t.jpg (thumbnail) and _l.jpg (viewer size).
+// data/thumbs/ab/abcdef0123456789_w.jpg (cover wall), _t.jpg (grid) and _l.jpg (viewer).
 type ThumbStore struct {
 	dir      string
 	sem      chan struct{} // caps concurrent decodes (each can use 100MB+ for big photos)
@@ -56,10 +60,15 @@ func (t *ThumbStore) Path(key, size string) string {
 func exists(p string) bool { _, err := os.Stat(p); return err == nil }
 
 func (t *ThumbStore) has(key string) bool {
-	return exists(t.Path(key, "t")) && exists(t.Path(key, "l"))
+	for _, s := range sizes {
+		if !exists(t.Path(key, s)) {
+			return false
+		}
+	}
+	return true
 }
 
-// Ensure makes sure both sizes exist, generating them at most once even if
+// Ensure makes sure every size exists, generating them at most once even if
 // many requests ask for the same photo at the same time.
 func (t *ThumbStore) Ensure(p *Photo, abs string) error {
 	if t.has(p.Key) {
@@ -76,7 +85,13 @@ func (t *ThumbStore) Ensure(p *Photo, abs string) error {
 	t.mu.Unlock()
 
 	t.sem <- struct{}{}
-	c.err = generate(abs, p.Orient, t.Path(p.Key, "t"), t.Path(p.Key, "l"))
+	if exists(t.Path(p.Key, "t")) && exists(t.Path(p.Key, "l")) {
+		// made by an older version without the wall size: derive it from the
+		// thumbnail instead of decoding the original again
+		c.err = deriveWall(t.Path(p.Key, "t"), t.Path(p.Key, "w"))
+	} else {
+		c.err = generate(abs, p.Orient, func(size string) string { return t.Path(p.Key, size) })
+	}
 	<-t.sem
 
 	t.mu.Lock()
@@ -150,7 +165,22 @@ func (t *ThumbStore) prune(valid map[string]bool) {
 	})
 }
 
-func generate(src string, orient int, thumbPath, largePath string) error {
+func deriveWall(thumbPath, wallPath string) error {
+	f, err := os.Open(thumbPath)
+	if err != nil {
+		return err
+	}
+	img, err := jpeg.Decode(f)
+	f.Close()
+	if err != nil {
+		return err
+	}
+	b := img.Bounds()
+	ww, wh := fit(b.Dx(), b.Dy(), wallMax)
+	return writeJPEG(wallPath, scaleTo(img, ww, wh, draw.CatmullRom), 72)
+}
+
+func generate(src string, orient int, out func(size string) string) error {
 	f, err := os.Open(src)
 	if err != nil {
 		return err
@@ -175,10 +205,15 @@ func generate(src string, orient int, thumbPath, largePath string) error {
 	large := applyOrientation(scaleTo(img, lw, lh, draw.BiLinear), orient)
 	tw, th := fit(large.Bounds().Dx(), large.Bounds().Dy(), thumbMax)
 	thumb := scaleTo(large, tw, th, draw.CatmullRom)
-	if err := writeJPEG(largePath, large, 85); err != nil {
+	ww, wh := fit(tw, th, wallMax)
+	wall := scaleTo(thumb, ww, wh, draw.CatmullRom)
+	if err := writeJPEG(out("l"), large, 85); err != nil {
 		return err
 	}
-	return writeJPEG(thumbPath, thumb, 80)
+	if err := writeJPEG(out("w"), wall, 72); err != nil {
+		return err
+	}
+	return writeJPEG(out("t"), thumb, 80) // written last: its presence means the set is complete
 }
 
 func fit(w, h, limit int) (int, int) {
